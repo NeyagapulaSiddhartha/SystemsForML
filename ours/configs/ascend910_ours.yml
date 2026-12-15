@@ -1,0 +1,60 @@
+# Ascend 910-class target for OUR method: same hardware as the baseline config
+# (dvfs_baseline/configs/ascend910_timing.yml, identical lines 16-48 below), plus the proposed hardware
+# extension: a separately clocked uncore domain and a SETFREQ instruction for core and uncore
+# (TOGSim branch ours-dev, all of it gated by dvfs_enable).
+#
+#   core domain   = 32 AICores (cube, vector, L1/UB)                 1000..1800 MHz, 100 MHz steps (as Ascend 910)
+#   uncore domain = L2 + NoC, one clock (L2 ticks with the NoC)      1000..1800 MHz, 100 MHz steps
+#   HBM           = NOT in the uncore domain, fixed at dram_freq_mhz (1200 MHz), as in the baseline
+#   SETFREQ sets a fixed frequency (no governor), held until the next SETFREQ of that domain.
+#
+# At core 1800 / uncore 1800 this config simulates exactly what the baseline config simulates at 1800 MHz.
+num_cores: 32
+core_freq_mhz: 1800
+core_stats_print_period_cycles: 10000
+num_systolic_array_per_core: 16
+
+vpu_num_lanes: 16
+vpu_spad_size_kb_per_lane: 64
+vpu_vector_length_bits: 256
+
+dram_type: ramulator2
+dram_freq_mhz: 1200
+dram_channels: 32
+dram_stats_print_period_cycles: 10000
+ramulator_config_path: ${PYTORCHSIM}/configs/ramulator2_configs/HBM2_TPUv4.yaml
+l2d_type: datacache
+l2d_config: S:16:128:512,32,L:B:m:W:L,A:192:4,32:0,32
+
+icnt_type: simple
+icnt_latency_cycles: 10
+icnt_freq_mhz: 1800
+icnt_injection_ports_per_core: 3
+
+pytorchsim_functional_mode: 0
+pytorchsim_timing_mode: 1
+
+codegen_mapping_strategy: autotune
+codegen_external_mapping_file: ''
+codegen_autotune_max_retry: 10
+codegen_autotune_template_topk: 4
+codegen_compiler_optimization: all
+codegen_conv_tile_search: traffic
+
+# ---- ours: core / uncore DVFS ----
+dvfs_enable: 1
+core_freq_levels_mhz: [1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800]
+uncore_freq_levels_mhz: [1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800]
+uncore_freq_mhz: 1800            # initial L2 + NoC clock (= icnt_freq_mhz of the baseline)
+core_switch_latency_ns: 0        # SETFREQ latency, set per experiment
+uncore_switch_latency_ns: 0
+
+
+# ---- architecture: L0 buffers (Ascend L0A/L0B/L0C + MTE1/FixPipe), identical to the baseline config ----
+# TOGs compiled before the frontend annotation (AsmParser/l0_annotate.py) are timed as without L0.
+l0_enable: 1
+l0a_size_kb: 64
+l0b_size_kb: 64
+l0c_size_kb: 256
+l0_load_bytes_per_cycle: 512     # MTE1  L1 -> L0A/L0B (16 banks x 32 B)
+l0_store_bytes_per_cycle: 512    # FixPipe L0C -> L1

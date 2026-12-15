@@ -1,0 +1,85 @@
+diff --git a/AsmParser/onnx_utility.py b/AsmParser/onnx_utility.py
+index 4f76ef3..c84d985 100644
+--- a/AsmParser/onnx_utility.py
++++ b/AsmParser/onnx_utility.py
+@@ -98,6 +98,28 @@ class compute_node(node):
+         self.torchsim_overlapping_cycle = overlapping_cycle
+         self.torchsim_compute_type = compute_type
+ 
++class set_freq_node(node):
++    """Compile-time DVFS: kernel-prologue frequency request.
++
++    The class name becomes the ONNX op_type, and every torchsim_* member becomes an
++    ONNX attribute, so this serialises to exactly what TOGSim expects
++    (TOGSim/src/TileGraphParser.cc: set_freq_node / torchsim_freq_domain / torchsim_freq_mhz).
++    """
++    def __init__(self, freq_domain="core", freq_mhz=1800, node_id=0):
++        super().__init__(node_id)
++        self.torchsim_freq_domain = freq_domain
++        self.torchsim_freq_mhz = int(freq_mhz)
++
++    def to_onnx(self):
++        # Standalone marker: TOGSim consumes it and `continue`s, so it must not
++        # appear in any other node's inputs or the tile parser dereferences a
++        # node it never registered.
++        return onnx.helper.make_node(
++            op_type="set_freq_node", inputs=[], outputs=[],
++            torchsim_freq_domain=self.torchsim_freq_domain,
++            torchsim_freq_mhz=self.torchsim_freq_mhz)
++
++
+ class stonne_node(node):
+     def __init__(self, tile_info, node_id=0):
+         super().__init__(node_id)
+diff --git a/AsmParser/tog_generator.py b/AsmParser/tog_generator.py
+index a12460e..cbba519 100644
+--- a/AsmParser/tog_generator.py
++++ b/AsmParser/tog_generator.py
+@@ -7,9 +7,11 @@ from collections import defaultdict
+ if __name__ == "__main__":
+     from onnx_utility import node, loop_index_node, loop_end_node, load_node, store_node, memory_wait_node, compute_node, connect_nodes, dump_onnx_graph
+     from onnx_utility import stonne_node, stonne_trace_compute_node, stonne_trace_load_node, stonne_trace_store_node
++    from onnx_utility import set_freq_node
+ else:
+     from AsmParser.onnx_utility import node, loop_index_node, loop_end_node, load_node, store_node, memory_wait_node, compute_node, connect_nodes, dump_onnx_graph
+     from AsmParser.onnx_utility import stonne_node, stonne_trace_compute_node, stonne_trace_load_node, stonne_trace_store_node
++    from AsmParser.onnx_utility import set_freq_node
+ 
+ 
+ def import_module_from_path(module_name, path):
+@@ -37,6 +39,7 @@ class tog_generator:
+     StonneTraceCompute= 6
+     StonneTraceLoad = 7
+     StonneTraceStore = 8
++    SetFreqNodeKind = 9   # compile-time DVFS (ours): kernel-prologue SETFREQ
+     def __init__(self, origins={"Unknown"}) -> None:
+         self.module_name = "tile_operation_graph"
+         self.module = None
+@@ -88,6 +91,9 @@ class tog_generator:
+             new_end_node = loop_end_node(loop_idx, self.new_node_id)
+             new_end_node.parent = dump_data["parents"][0]
+             self.new_node_id += 1
++        elif node_type == self.SetFreqNodeKind:
++            new_node = set_freq_node(dump_data["torchsim_freq_domain"],
++                                     dump_data["torchsim_freq_mhz"], node_id)
+         elif node_type == self.DMANodeKind:
+             tile_info = {}
+             tile_info["base_addr"] = dump_data["base_address"]
+@@ -212,6 +218,17 @@ class tog_generator:
+     def generate_tile_graph(self, name="tile_graph", cycle_list=list, x_offset=int, w_offset=int, vector_lane=int, stonneGraph=False):
+         node_list = list(self.node_dict.values())[1:]
+         if len(node_list):
++            # The root is excluded from the ONNX graph, so every node that hangs
++            # directly off it must lose that parent -- not just the first one.
++            # (With a compile-time SETFREQ node present, root has >1 child.)
++            root = list(self.node_dict.values())[0]
++            for _child in root.get_child():
++                _child.set_parent([])
++            # a SETFREQ marker carries no data: detach its successors too
++            for _n in self.node_dict.values():
++                if isinstance(_n, set_freq_node):
++                    for _c in _n.get_child():
++                        _c.set_parent([])
+             node_list[0].set_parent([])
+             for iter_node in self.node_dict.values():
+                 if isinstance(iter_node, compute_node):

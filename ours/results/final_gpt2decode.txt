@@ -1,0 +1,21 @@
+== policies ==
+== instrument: base ==
+instrumented 23 kernels -> /tmp/claude-1013/-data-cs23mtech12010-sysMLProject/b76b9570-accf-41a3-9342-519346e4bcca/scratchpad/sens/r25_gpt2decode/i_base
+frequency distribution: {1700: 23}
+== instrument: ours ==
+instrumented 23 kernels -> /tmp/claude-1013/-data-cs23mtech12010-sysMLProject/b76b9570-accf-41a3-9342-519346e4bcca/scratchpad/sens/r25_gpt2decode/i_ours
+frequency distribution: {1700: 23}
+== instrument: 1800 ==
+instrumented 23 kernels -> /tmp/claude-1013/-data-cs23mtech12010-sysMLProject/b76b9570-accf-41a3-9342-519346e4bcca/scratchpad/sens/r25_gpt2decode/i_1800
+frequency distribution: {1800: 23}
+== null control: the all-1800 build must reproduce the originals ==
+  rebuilt@1800 == original@1800 in 23/23 kernels
+== score ==
+=== gpt2decode: real instrumented execution, 23 kernels ===
+=== gpt2decode: real instrumented execution, 23 kernels ===
+policy                                 loss   AICore  AICore E    SoC E      PPW  runs
+baseline (Wang et al., profiled)      0.30%   -4.55%    -4.26%   -0.68%   +4.44%   2-3
+                                     policy: {1700: 23}
+OURS (compile-time)                   0.30%   -4.55%    -4.26%   -0.68%   +4.44%     0
+                                     policy: {1700: 23}
+all-1800 reference                    0.00%    0.00%    +0.00%   +0.00%   +0.00%      (174.6 us, 56.20 W)

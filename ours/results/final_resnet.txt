@@ -1,0 +1,21 @@
+== policies ==
+== instrument: base ==
+instrumented 72 kernels -> /tmp/claude-1013/-data-cs23mtech12010-sysMLProject/b76b9570-accf-41a3-9342-519346e4bcca/scratchpad/sens/r25_resnet/i_base
+frequency distribution: {1200: 4, 1300: 21, 1800: 47}
+== instrument: ours ==
+instrumented 72 kernels -> /tmp/claude-1013/-data-cs23mtech12010-sysMLProject/b76b9570-accf-41a3-9342-519346e4bcca/scratchpad/sens/r25_resnet/i_ours
+frequency distribution: {1200: 8, 1300: 19, 1800: 45}
+== instrument: 1800 ==
+instrumented 72 kernels -> /tmp/claude-1013/-data-cs23mtech12010-sysMLProject/b76b9570-accf-41a3-9342-519346e4bcca/scratchpad/sens/r25_resnet/i_1800
+frequency distribution: {1800: 72}
+== null control: the all-1800 build must reproduce the originals ==
+  rebuilt@1800 == original@1800 in 71/72 kernels
+    MISMATCH ('00_conv7x7s2_3-64', 335322, 335357)
+== score ==
+=== resnet: real instrumented execution, 72 kernels ===
+policy                                 loss   AICore  AICore E    SoC E      PPW  runs
+baseline (Wang et al., profiled)      0.71%   -7.77%    -7.11%   -0.76%   +7.66%   2-3
+                                     policy: {1200: 4, 1300: 21, 1800: 47}
+OURS (compile-time)                   1.22%   -8.66%    -7.54%   -0.43%   +8.16%     0
+                                     policy: {1200: 8, 1300: 19, 1800: 45}
+all-1800 reference                    0.00%    0.00%    +0.00%   +0.00%   +0.00%      (3435.8 us, 43.80 W)

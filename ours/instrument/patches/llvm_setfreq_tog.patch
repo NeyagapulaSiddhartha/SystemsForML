@@ -1,0 +1,68 @@
+diff --git a/mlir/include/mlir/Analysis/TileOperationGraph.h b/mlir/include/mlir/Analysis/TileOperationGraph.h
+index 2b05fb2e5..228a94083 100644
+--- a/mlir/include/mlir/Analysis/TileOperationGraph.h
++++ b/mlir/include/mlir/Analysis/TileOperationGraph.h
+@@ -64,6 +64,8 @@ public:
+       LoopNodeKind,
+       DMANodeKind,
+       DMAWaitNodeKind,
++      /* 5..8 are reserved for the Stonne node kinds in AsmParser/tog_generator.py */
++      SetFreqNodeKind = 9,
+   };
+   template<typename T>
+   void printLoopInfo(std::string& name, const std::vector<T>& vec) const {
+@@ -170,6 +172,33 @@ private:
+   }
+ };
+ 
++/// Compile-time DVFS: a kernel-prologue frequency request.  Emitted when the kernel
++/// function carries `torchsim_freq_mhz` (and optionally `torchsim_freq_domain`).
++/// Becomes a `set_freq_node` in tile_graph.onnx, which TOGSim applies when the kernel
++/// is launched (TOGSim/src/TileGraphParser.cc).  Kernel granularity only: it is emitted
++/// as the first child of the graph root, so it sits outside every loop.
++class TOGSetFreqNode : public TOGNode {
++private:
++  std::string freq_domain;
++  int freq_mhz;
++ public:
++  TOGSetFreqNode(const std::string &domain, int mhz)
++      : TOGNode("SetFreqNode"), freq_domain(domain), freq_mhz(mhz) {}
++  std::string getFreqDomain() const { return freq_domain; }
++  int getFreqMhz() const { return freq_mhz; }
++  void display() const override {
++    TOGNode::display();
++    std::cout << ",\n";
++    std::cout << "\t\"torchsim_freq_domain\": \"" << freq_domain << "\",\n";
++    std::cout << "\t\"torchsim_freq_mhz\": " << freq_mhz << "\n";
++    std::cout << "}\n";
++  }
++  NodeKind getKind() const override { return SetFreqNodeKind; }
++  static bool classof(const TOGNode *node) {
++    return node->getKind() == SetFreqNodeKind;
++  }
++};
++
+ class TOGDMANode : public TOGNode {
+   std::string base_addr;
+   std::vector<int> tile_size;
+diff --git a/mlir/test/lib/Analysis/TestTileOperationGraph.cpp b/mlir/test/lib/Analysis/TestTileOperationGraph.cpp
+index 7103f86d6..32e58e19e 100644
+--- a/mlir/test/lib/Analysis/TestTileOperationGraph.cpp
++++ b/mlir/test/lib/Analysis/TestTileOperationGraph.cpp
+@@ -813,6 +813,16 @@ void TestTileOperationGraph::runOnOperation() {
+     if (name != "affine.for")
+       continue;
+     TOGNode *dummy = new TOGNode("root");
++    /* Compile-time DVFS: if the characterization annotated this kernel with a
++       frequency, emit it as the first child of root (kernel prologue, loop depth 0). */
++    if (auto mhzAttr = getOperation()->getAttrOfType<IntegerAttr>("torchsim_freq_mhz")) {
++      std::string domain = "core";
++      if (auto d = getOperation()->getAttrOfType<StringAttr>("torchsim_freq_domain"))
++        domain = d.getValue().str();
++      auto *fnode = new TOGSetFreqNode(domain, (int)mhzAttr.getInt());
++      fnode->addParent(dummy);
++      dummy->addChild(fnode);
++    }
+     resetMatmulFsm();
+     printOperation(op, dummy);
+     dummy->bfs();

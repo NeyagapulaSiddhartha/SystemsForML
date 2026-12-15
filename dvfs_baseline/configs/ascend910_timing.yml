@@ -1,0 +1,58 @@
+# Ascend 910-class target for the Wang et al. ASPLOS'25 DVFS baseline (PyTorchSim / TOGSim).
+#
+# Sources: Hot Chips 2019 "DaVinci" slides (paper Ref [24]) for the hardware; ASPLOS'25 paper for DVFS range.
+#   32 DaVinci Max AI cores; cube 16^3 = 4096 FP16 MACs/cycle/core; vector 2048-bit; L1 1 MB, UB 256 KB, L0C 256 KB per core
+#   on-chip buffer (L2) 32 MB; L2 bandwidth "910: 3TB/s / 32" (~94 GB/s per core); 4 x HBM2, ~1.2 TB/s
+#   Frequency 1000-1800 MHz in 100 MHz steps, baseline 1800 MHz (paper Sect. 5.1, 6.3.1)
+#
+# Mapping onto PyTorchSim (approximations, see BASELINE_IMPLEMENTATION_PLAN.md Part B.11):
+#   cube        -> 16 weight-stationary 16x16 systolic arrays per core (= 4096 MACs/cycle; dataflow differs)
+#   vector      -> 16 lanes x 256-bit (gem5 and Spike are hard-wired to VLEN=256, so 2x the real 2048-bit width)
+#   L1          -> 16 lanes x 64 KB scratchpad = 1 MB (UB / L0A/B/C not modelled separately)
+#   L2          -> per-DRAM-channel data cache, 16 sets x 128 B x 512 ways = 1 MB/channel x 32 channels = 32 MB
+#   HBM         -> 32 HBM2 channels x 38.4 GB/s = ~1229 GB/s
+#   C (Eq. 1)   -> icnt_injection_ports_per_core x 32 B per core cycle; 3 ports = 96 B/cycle ~ 94 GB/s/core at ~1 GHz
+#   uncore      -> DRAM 1200 MHz and NoC 1800 MHz held fixed while core_freq_mhz is swept
+num_cores: 32
+core_freq_mhz: 1800
+core_stats_print_period_cycles: 10000
+num_systolic_array_per_core: 16
+
+vpu_num_lanes: 16
+vpu_spad_size_kb_per_lane: 64
+vpu_vector_length_bits: 256
+
+dram_type: ramulator2
+dram_freq_mhz: 1200
+dram_channels: 32
+dram_stats_print_period_cycles: 10000
+ramulator_config_path: ${PYTORCHSIM}/configs/ramulator2_configs/HBM2_TPUv4.yaml
+l2d_type: datacache
+l2d_config: S:16:128:512,32,L:B:m:W:L,A:192:4,32:0,32
+
+icnt_type: simple
+icnt_latency_cycles: 10
+icnt_freq_mhz: 1800
+icnt_injection_ports_per_core: 3
+
+pytorchsim_functional_mode: 0   # timing-only copy of ascend910.yml (functional check off -> much faster)
+pytorchsim_timing_mode: 1
+
+codegen_mapping_strategy: autotune
+codegen_external_mapping_file: ''
+codegen_autotune_max_retry: 10
+codegen_autotune_template_topk: 4
+codegen_compiler_optimization: all
+# dvfs-dev addition: conv tiles also searched over the output-channel tile and ranked by estimated DRAM traffic
+# (default GEMM-first search gives 1x1 spatial tiles on this 16-lane / 1 MB config -> weights re-streamed per pixel)
+codegen_conv_tile_search: traffic
+
+# ---- architecture: L0 buffers (Ascend L0A/L0B/L0C + MTE1/FixPipe), shared by baseline and ours ----
+# TOGSim dvfs-dev bc07293 (+ 99556d2 annotation fix). Operand sizes are written into each TOG by the frontend (AsmParser/l0_annotate.py);
+# TOGs compiled before that have no sizes and are timed as without L0.
+l0_enable: 1
+l0a_size_kb: 64
+l0b_size_kb: 64
+l0c_size_kb: 256
+l0_load_bytes_per_cycle: 512     # MTE1  L1 -> L0A/L0B (16 banks x 32 B)
+l0_store_bytes_per_cycle: 512    # FixPipe L0C -> L1

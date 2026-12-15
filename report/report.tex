@@ -1,0 +1,633 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.72in]{geometry}
+\usepackage{booktabs,amsmath,amssymb,url,multirow,times,graphicx}
+\usepackage{tikz}
+\usepackage{framed}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\def\UrlBreaks{\do\/\do-\do\.\do\_}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{1.5pt}
+\pagestyle{plain}
+
+\title{\vspace{-1.6em}\textbf{Phase-Aware Energy Optimization for LLM Inference on an NPU,\\
+Decided Entirely at Compile Time}\\[2pt]
+\large An MLIR cost model, a \textsc{SetFreq} ISA extension, and zero profiling runs}
+\author{\normalsize
+N.~Siddhartha (\texttt{CS26RESCH11010}) \qquad
+Vishal Kumar Patwa (\texttt{cs23mtech12010}) \\[2pt]
+\normalsize Paarth Nakara (\texttt{cs26mtech02005@iith.ac.in}) \\[5pt]
+\small\textbf{Course:} Systems for Machine Learning \qquad \textbf{Course Instructor:} Dr.~Abhijit Das}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-1.2em}
+
+\begin{abstract}\small\noindent
+LLM inference has two phases with opposite demands: prefill is compute-bound, while
+autoregressive decode streams weights and is memory-bandwidth-bound. The same NPU therefore
+wants different clocks in each phase, yet existing runtimes decide this by profiling every
+operator at two or three frequencies. We ask whether the compiler can decide instead. We extend
+the simulated NPU with a \textsc{SetFreq} instruction, add an MLIR analysis pass that predicts
+from each kernel's IR how its time divides between compute and memory, select a per-kernel
+frequency from that prediction, and write it back into the IR as an attribute the compiler
+lowers to \textsc{SetFreq}. The kernel is never executed while deciding. Against a
+reimplementation of Wang~et~al.~(ASPLOS'25) on an Ascend~910-class configuration, our policy
+saves more AICore energy and gives higher performance per watt on BERT prefill, GPT-2 decode and
+ResNet-50 with zero profiling runs, costing $0.5$--$1.2$ points more performance loss. The model
+recovers the phase asymmetry it was never told about: it predicts $64.7\%$ of decode time to be
+frequency-insensitive against $48.0\%$ for prefill, and on decode it selects exactly the same
+frequency as the profiling method for all 23 kernels.
+\end{abstract}
+
+\section{Introduction}
+
+\textbf{Project goals.} AI accelerators (NPUs) waste electrical power when
+their math cores run at top speed (1800\,MHz) while waiting on data from off-chip memory
+(DRAM). Slowing the core clock during memory-waiting steps saves dynamic power ($fV^{2}$)
+with little slowdown, but existing methods discover where to slow down by test-running every
+neural-network layer at multiple frequencies first---which costs profiling runs and breaks when
+input shapes change. Our project has four goals: (1)~inspect each kernel's compiler IR before
+execution to predict whether it is math-bound or memory-bound and pick a clock speed at
+compile time; (2)~add a \textsc{SetFreq} instruction and compiler lowering to the simulator so
+those decisions execute; (3)~compare fairly against a runtime-profiling baseline under
+identical simulator and power assumptions; and (4)~establish where the approach applies---and
+where it does not---across hardware architectures, workloads, modeling assumptions, and
+numerical precision (Section~\ref{sec:lim}).
+
+LLM inference comprises two phases with opposing demands. Prefill consumes the prompt at once,
+saturates the systolic arrays, and is compute-bound. Autoregressive decode emits one token at a
+time, has no batch over which to amortise weight traffic, and is bound by memory bandwidth. A
+core stalled on DRAM can run at a lower clock at negligible cost in time while drawing
+substantially less $fV^{2}$ switching power, so the two phases admit different frequencies.
+Operators within a phase vary in the same way.
+
+Exploiting this requires a mechanism and a policy. The target provides neither in full: its core
+clock is adjustable, but the uncore---L2 and the on-chip network---is fixed. We therefore propose
+\textsc{SetFreq}, an ISA extension placing the uncore in its own clock domain and allowing
+software to set either domain, exposed through the compiler. HBM remains fixed, as on the real
+part. The policy evaluated here drives the core domain only.
+
+For the policy, the established approach is measurement. Wang et al.~\cite{wang} profile every
+operator at two or three frequencies, fit a per-operator timing model, and apply it through a
+governor. This is accurate but costs profiling runs, and the fitted constants do not transfer to
+a new tensor shape---and shape is precisely what differs between prefill and decode. We ask
+whether the compiler can decide instead, reading each kernel's MLIR, predicting how its time
+divides between compute and memory, and writing the chosen frequency back into the IR without
+ever executing the kernel.
+
+\textbf{Research question.} Can a compiler, with no profiling run of the kernel it is
+optimizing, recover the phase structure of LLM inference and choose per-kernel frequencies that
+save as much energy as a runtime method?
+
+\textbf{Contributions.} (i) \textsc{SetFreq}, an ISA extension giving the uncore its own clock
+domain and letting software set the core or uncore frequency, reachable from an MLIR attribute
+that the compiler lowers through the tile-graph backend; (ii) an MLIR
+analysis pass that extracts every term of a per-kernel cost model from the IR, whose compute
+and barrier counts match the simulator exactly; (iii) an evaluation across both LLM inference
+phases and a CNN control, against a reimplementation of the runtime method~\cite{wang}; and
+(iv) a measurement showing the DRAM ceiling does not move with the core clock, which is what
+justifies the form of our model.
+
+\section{Proposed Work}\label{sec:method}
+
+\subsection{Target, baseline and notation}
+
+The target is a 32-core Ascend~910-class NPU~\cite{davinci}: each core has $n_{\mathrm{arr}}=16$
+weight-stationary $16\times16$ systolic arrays, a 16-lane 256-bit vector unit, a 1\,MB
+scratchpad, and $3\times32$\,B/cycle DMA injection ports; the chip has 32\,MB L2 and 32 HBM2
+channels. Core frequency $f$ sweeps 1000--1800\,MHz in 100\,MHz steps, with 1800\,MHz as the reference.
+In the unmodified target the uncore (L2 and NoC) is pinned at 1800\,MHz and HBM at 1200\,MHz;
+our \textsc{SetFreq} extension (Section~\ref{sec:instr}) gives the uncore its own domain over the same
+range, while HBM remains fixed. Kernels are compiled through
+MLIR~\cite{mlir} and simulated with PyTorchSim/TOGSim~\cite{pytorchsim}, whose memory model is
+Ramulator~\cite{ramulator}.
+
+We reimplement the runtime method of Wang et al.~\cite{wang} as the baseline: its per-operator
+timing model $T(f)=(af^{2}+c)/f$ fitted from measured points, its power model
+$P=\alpha\,\mathit{act}\,fV^{2}+\beta fV^{2}+\theta V+\gamma\Delta T V$ with
+$\Delta T=k\,P_{\mathrm{SoC}}$, its LFC/HFC stage classifier, and its genetic search. The
+baseline consumes \emph{measured} cycles and \emph{measured} activity. Our method substitutes
+compile-time predictions for both and changes nothing else, including the stage-merging
+interval. The comparison therefore isolates one variable: the source of the per-kernel
+estimates.
+
+\subsection{Overview}
+
+Figure~1 shows the flow. A kernel enters as MLIR. Stage~1 of our analysis pass
+records \texttt{linalg} matmul geometry before VCIX lowering; stage~2, after lowering, records
+DMA descriptors, barriers and VCIX triggers, and emits one JSON record per kernel
+(Section~\ref{sec:extract}). A closed-form model turns that record into $\mathrm{Cycles}(f)$ at all
+nine frequencies and an activity triple (Section~\ref{sec:perf}). Those feed the unmodified baseline
+pipeline, which returns one frequency per kernel (Section~\ref{sec:sel}). The frequency is written
+back onto the kernel function as an attribute, and the compiler lowers it to a hardware
+\texttt{SETFREQ} (Section~\ref{sec:instr}). No step executes the kernel.
+
+\begin{figure}[!htb]
+\centering
+\begin{tikzpicture}[
+  font=\small, scale=1.0, transform shape,
+  box/.style={draw, rounded corners=2pt, minimum height=7.5mm, align=center, inner xsep=5pt, inner ysep=3pt},
+  ours/.style={box, fill=blue!8, draw=blue!55},
+  ext/.style={box, fill=black!5, draw=black!45},
+  >={Stealth[length=2.2mm]}, line width=0.5pt, node distance=4mm]
+\node[ext] (mlir) {kernel\\\texttt{.mlir}};
+\node[ours, right=of mlir] (pass) {cost-model pass\\stage 1\,+\,2};
+\node[ours, right=of pass] (model) {$\mathrm{Cycles}(f)$\\+ activity};
+\node[ext, right=of model] (ga) {policy search\\(unmodified)};
+\node[ours, right=of ga] (attr) {IR attribute\\\texttt{freq\_mhz}};
+\node[ext, right=of attr] (tog) {TOG pass\\\textsc{SetFreq}};
+\node[ext, right=of tog] (sim) {TOGSim\\applies $f$};
+\foreach \a/\b in {mlir/pass, pass/model, model/ga, ga/attr, attr/tog, tog/sim}
+  \draw[->] (\a) -- (\b);
+\begin{scope}[on background layer]
+\node[draw, dashed, draw=blue!45, line width=0.6pt, rounded corners, fit=(pass)(model), inner sep=3.5pt] {};
+\end{scope}
+\end{tikzpicture}\\[1pt]
+\parbox{0.95\linewidth}{\footnotesize\textbf{Figure 1:} Workflow. Shaded boxes are this work,
+the rest the existing toolchain; the dashed group is compile-time characterization. The kernel
+is never executed between its IR and the chosen frequency.}
+\end{figure}
+
+\subsection{Performance model}\label{sec:perf}
+
+Core work and DMA overlap rather than serialise, so per kernel we take the roofline
+view~\cite{roofline}:
+\begin{equation}
+\mathrm{Cycles}(f)=\max\bigl(c_{\mathrm{core}},\; b_{\mathrm{mem}}\cdot f\bigr),
+\label{eq:main}
+\end{equation}
+where $c_{\mathrm{core}}$ is a \emph{cycle count} on the core clock and $b_{\mathrm{mem}}$ is a
+frequency-independent \emph{time}, so raising $f$ shrinks the first term in wall time and grows
+the second in cycles. Which term wins is simultaneously the memory-bound test and the DVFS
+decision. Equation~\ref{eq:main} uses $\max$ rather than a sum because the measured ratio
+between the two terms is either above $2.6$ or below $0.03$ on every kernel we examined, never
+between; Section~\ref{sec:bw} shows the ceiling is flat in $f$, which is what makes $b_{\mathrm{mem}}$
+frequency-independent.
+
+With $S$ the number of subgraphs, $N_{c}=\min(S,32)$ active cores and
+$R=\lceil S/32\rceil$ waves,
+\begin{align}
+c_{\mathrm{core}} &= \max\bigl(\,\underbrace{I + C_{\mathrm{sa}} + C_{\mathrm{mte1}} +
+   C_{\mathrm{vec}}}_{\text{core pipeline}},\; \underbrace{B/\beta_{\mathrm{port}}}_{\text{DMA issue}}\bigr)\cdot R,
+\label{eq:ccore}\\[2pt]
+b_{\mathrm{mem}} &= \frac{B\cdot S}{\mathrm{BW}_{\max}\cdot
+   \dfrac{w}{w+R_{0}}}\times 10^{6}\ \ [\mu\mathrm{s}],
+\label{eq:bmem}
+\end{align}
+with $\beta_{\mathrm{port}}=96$\,B/cycle (three ports $\times$ 32\,B),
+$\mathrm{BW}_{\max}=1845$\,GB/s measured in Section~\ref{sec:bw}, and $R_{0}=60$\,B a fitted
+contiguity constant. $B$ is DMA bytes per subgraph and $w$ their byte-weighted mean contiguous
+DRAM run. Chip traffic scales with $S$, not with $N_{c}R$: the last wave is usually partially
+populated, and conflating the two over-counted bytes on 31 of 95 kernels.
+
+The term structure matters for a reason beyond accuracy. The per-core injection limit already
+appears inside $c_{\mathrm{core}}$ as $B/\beta_{\mathrm{port}}$, so any additional core-count
+penalty on $\mathrm{BW}_{\max}$ would charge the same constraint twice. We fitted exactly such a
+term, it survived on BERT and ResNet, and Section~\ref{sec:decode} shows how GPT-2 decode falsified it.
+
+The power model needs one further per-kernel input, the activity triple. Each component is a
+chip-wide duty cycle,
+\begin{equation}
+r_{u}=\frac{C_{u}}{\mathrm{Cycles}(f)}\cdot\frac{N_{c}}{32},
+\qquad u\in\{\text{systolic},\text{vector},\text{dma}\},
+\label{eq:act}
+\end{equation}
+the $N_{c}/32$ factor accounting for cores left idle by a kernel with $S<32$. The triple need
+not sum to one, since the units overlap.
+
+\subsection{Extracting the terms from the IR}\label{sec:extract}
+
+Every quantity in Equations~\ref{eq:ccore}--\ref{eq:act} is read from the IR by a C++ MLIR
+pass that runs inside the real compilation pipeline. It runs in two stages because the
+information is split: \texttt{linalg.matmul} shapes exist only \emph{before} lowering to VCIX,
+while DMA barriers and VCIX triggers exist only \emph{after} it. A file-scope store carries
+geometry from stage~1 to stage~2.
+
+\begin{center}\small
+\begin{tabular}{llp{0.44\linewidth}}
+\toprule
+Term & IR source & Rule \\
+\midrule
+$C_{\mathrm{sa}}$ & \texttt{vcix} triggers, \texttt{linalg} shapes &
+  $M\lceil K/16\rceil\lceil N/16\rceil\,t/n_{\mathrm{arr}}$: a matmul streams its $M$ rows one
+  per cycle across the arrays \\
+$I$ & instruction counts &
+  MOVIN\,+\,MOVOUT\,+\,MATMUL\,+\,PRELOAD\,+\,BAR; TOGSim issues $\le 1$ per core per cycle \\
+$n_{\mathrm{bar}}$ & \texttt{memref.dma\_wait} &
+  $2n_{\mathrm{matmul}}+n_{\mathrm{preload}}$: each matmul waits on two operands, each preload
+  on one \\
+$C_{\mathrm{mte1}}$ & operand bytes & $\text{bytes}/512$ (L1$\to$L0, 16 banks $\times$ 32\,B) \\
+$C_{\mathrm{vec}}$ & \texttt{arith}/\texttt{math} ops & $\lceil \text{bytes}/\mathrm{VLEN}\rceil+1.5$ per instruction \\
+$B$, $w$ & \texttt{memref.dma\_start} &
+  one DMA per instance after \texttt{-dma-fine-grained}; $w$ is the extent of whichever
+  dimension carries unit DRAM stride \\
+$S$ & \texttt{affine.for} & product of trip counts of loops marked \texttt{outer\_loop} \\
+\bottomrule
+\end{tabular}\\[2pt]
+\parbox{0.92\linewidth}{\footnotesize\textbf{Table 1:} Each model term and the IR construct it
+is read from. Section~\ref{sec:valid} validates these counts against the simulator.}
+\end{center}
+
+Figure~2 shows the construct-to-term mapping on a real kernel, BERT's \texttt{q\_proj}.
+
+\begin{figure}[!htb]
+\centering
+\begin{framed}\vspace{-6pt}
+\begin{verbatim}
+func.func @kernel(%X: memref<1572864xf32>,   // DRAM: activations
+                  %W: memref<589824xf32>,    // DRAM: weights
+                  %Bias: memref<768xf32>,    // DRAM: bias
+                  %Y: memref<1572864xf32>) {
+ affine.for %i0 = 0 to 2048 step 256 {       // (A) outer_loop -> S
+ affine.for %i1 = 0 to  768 step 384 {       // (A)
+   memref.dma_start %Bias[..], %Y_buf[..]    // (B) MOVIN, async
+     {dram_stride=[0,1],                     //     stride 0 = broadcast
+      subtile_size=[256,384], async=1}
+   affine.for %i2 = 0 to 768 step 48 {       // (C) DMA repetitions
+     memref.dma_start %X[..], %X_buf[..]     // (B) run = 48*4 = 192 B
+       {dram_stride=[768,1], subtile_size=[256,48]}
+     memref.dma_start %W[..], %W_buf[..]     // (B)
+       {dram_stride=[1,768], subtile_size=[48,384]}
+     linalg.matmul ins(%X_buf, %W_buf)       // (D) PE: M=256,K=48,N=384
+   }
+   affine.for %c = 0 to 1 { ... }            // (E) vector epilogue
+   memref.dma_start %Y_buf[..], %Y[..]       // (F) MOVOUT
+ }}}
+\end{verbatim}
+\vspace{-10pt}\end{framed}\vspace{-4pt}
+\parbox{0.93\linewidth}{\footnotesize\textbf{Figure 2:} BERT \texttt{q\_proj}, tagged with the
+unit each construct drives: \textbf{(A)} subgraph count, \textbf{(B,\,F)} DMA,
+\textbf{(C)} repetitions, \textbf{(D)} systolic array, \textbf{(E)} vector unit. Here
+$c_{\mathrm{core}}=76{,}066$ against $b_{\mathrm{mem}}\!\cdot\!1800=32{,}994$: core-bound, so
+the clock stays high.}
+\end{figure}
+
+Two details are load-bearing. First, an asynchronous DMA whose tag key already exists in the
+subgraph is skipped by the hardware model, so the pass must replay that de-duplication by
+walking the enclosing loop nest and multiplying only the trip counts that appear in the tag
+expression; without it every kernel looks memory-bound and the resulting policy loses 19.5\%
+performance. Second, a transfer cannot move more bytes than its source buffer holds, which
+matters for small broadcast operands such as bias and normalisation vectors.
+
+\subsection{Frequency selection}\label{sec:sel}
+
+The JSON record is evaluated by Equations~\ref{eq:main}--\ref{eq:act} at all nine frequencies
+and emitted in the same schema the baseline's profiler produces. From there the baseline
+pipeline runs unmodified: Func-2 fitting, the stage classifier, and the genetic search over
+per-stage frequencies under a 2\% loss target. Both arms therefore use identical selection
+machinery, and only the profile differs.
+
+\subsection{Instrumenting the IR}\label{sec:instr}
+
+\textsc{SetFreq} takes a domain and a frequency; the simulator applies it at a kernel boundary,
+draining outstanding work first when a clock actually changes. The chosen frequency is attached
+to the kernel function as \texttt{torchsim\_freq\_mhz} with \texttt{torchsim\_freq\_domain}. We
+patched the tile-operation-graph pass to emit a \texttt{SetFreqNode} as the first child of the
+graph root, which guarantees loop depth zero, and the graph serialiser to write it as a
+\texttt{set\_freq\_node}; TOGSim applies it at kernel start. On BERT the node was emitted in 23
+of 23 kernels and the requested frequency applied in all 23. For Section~\ref{sec:eval} we use an
+equivalent route that injects the same node into the compiled graph: both give identical cycle
+counts on the same kernel, and the second is simpler to run across three workloads. An IR
+attribute yields one frequency per compiled artefact, since one artefact serves every layer
+that reuses it; we therefore evaluate one transformer layer, the unit that repeats, so neither
+arm is forced to collapse a multi-layer schedule.
+
+\section{Evaluation}\label{sec:eval}
+
+\subsection{Setup}
+
+Three workloads covering both LLM inference phases plus a non-LLM control. BERT-base prefill
+(b4, s512) is the compute-bound phase: GEMM-heavy, 14--32 cores per kernel. GPT-2 decode
+(b1, s512) is the memory-bound phase: one token, no batch over which to amortise weight
+traffic, 1--12 cores. ResNet-50 (b8) is a convolutional control, included to check the model
+does not merely fit transformers. Every
+policy is instrumented into the compiled artefact and really executed; cycles and activity are
+measured, and only the conversion to watts is modelled, using the baseline's own equations and
+published anchors identically for both arms. Each experiment also builds an all-1800 variant in
+which the instrumentation is applied but changes nothing; it must reproduce the original
+artefacts exactly, and does so in 23/23 BERT, 23/23 decode and 71/72 ResNet kernels (the
+exception differs by 35 cycles in 335,322).
+
+\subsection{Cost model accuracy}\label{sec:valid}
+
+Across 800 compiled kernel variants, with no pass failures:
+
+\begin{center}\small
+\begin{tabular}{lrr}
+\toprule
+Term & exact & median error\\
+\midrule
+Compute instructions & 92/92 & $+0.00\%$\\
+Barriers & 92/92 & $+0.00\%$\\
+DMA in & 615/800 & $+0.00\%$\\
+DMA out & 651/800 & $+0.00\%$\\
+\bottomrule
+\end{tabular}
+\\[2pt]\parbox{0.92\linewidth}{\footnotesize\textbf{Table 2:} Cost terms predicted from the IR against TOGSim's own instruction counts, over 800 compiled kernel variants.}
+\end{center}
+
+Compute and barrier counts are exact everywhere; DMA counts are exact on about four fifths of
+kernels, and Section~\ref{sec:lim} gives the known cause of the rest. The 800 figure counts every
+variant the autotuner produced, not only the 95 that execute. Two independent derivations of
+the matmul count, from VCIX triggers and from \texttt{linalg} shapes, agree exactly. Predicting
+total cycles over the 95 executed kernels at all nine frequencies, typical error is
+$1.29\times$.
+
+\subsection{The DRAM ceiling does not follow the core clock}\label{sec:bw}
+
+Equation~3 requires a peak bandwidth. The configured nominal value is 1228.8\,GB/s. We measured
+the achieved ceiling instead, over 4{,}924 complete statistics periods: it is
+$1844$--$1845$\,GB/s at every core frequency from 1000 to 1800\,MHz. Two observations follow.
+First, the nominal value understates the ceiling by exactly $1.50\times$, because the memory
+model retires one request per channel per cycle at 1800\,MHz rather than at the configured DRAM
+clock. Second, and more importantly, the ceiling is invariant in $f$. This is the condition
+under which $b_{\mathrm{mem}}$ in Equation~3 is a fixed time, and therefore the condition under
+which Equation~1 is well formed. It had not previously been verified.
+
+\subsection{End-to-end result}
+
+\begin{center}\small
+\begin{tabular}{llrrrrr}
+\toprule
+Workload & Policy & Loss & AICore $E$ & SoC $E$ & PPW & Profiling runs\\
+\midrule
+\multirow{2}{*}{BERT prefill}
+ & baseline & $2.04\%$ & $-3.37\%$ & $+0.88\%$ & $+3.49\%$ & 2--3\\
+ & ours & $3.20\%$ & $\mathbf{-4.80\%}$ & $+1.48\%$ & $\mathbf{+5.04\%}$ & 0\\
+\midrule
+\multirow{2}{*}{GPT-2 decode}
+ & baseline & $0.30\%$ & $-4.26\%$ & $-0.68\%$ & $+4.44\%$ & 2--3\\
+ & ours & $0.30\%$ & $\mathbf{-4.26\%}$ & $-0.68\%$ & $\mathbf{+4.44\%}$ & 0\\
+\midrule
+\multirow{2}{*}{ResNet-50}
+ & baseline & $0.71\%$ & $-7.11\%$ & $-0.76\%$ & $+7.66\%$ & 2--3\\
+ & ours & $1.22\%$ & $\mathbf{-7.54\%}$ & $-0.43\%$ & $\mathbf{+8.16\%}$ & 0\\
+\bottomrule
+\end{tabular}
+\\[2pt]\parbox{0.92\linewidth}{\footnotesize\textbf{Table 3:} End-to-end result. Both policies are instrumented into the compiled artefact and really executed; only the conversion to watts is modelled, identically for both rows.}
+\end{center}
+
+Table~4 reports the end-to-end result. The compile-time policy obtains higher AICore energy
+savings and higher performance per watt than the profiling baseline on all three workloads,
+using no profiling run of the kernel it optimizes. It costs $1.16$ additional points of
+performance loss on BERT and $0.51$ on ResNet-50.
+
+On GPT-2 decode the two policies are identical: the model selects the same frequency for all 23
+kernels, so every column matches. Decode is both the most tractable case, since almost all of
+its time is spent waiting on weight traffic, and the only workload not used to fit any constant
+in the model. The phase structure of Section~1 is recovered by static analysis alone: the model
+predicts $64.7\%$ of decode time to be frequency-insensitive against $48.0\%$ of prefill time.
+
+The SoC column qualifies the result. AICore accounts for roughly one fifth of chip power, so a
+latency increase of a few percent can cost more in static power elsewhere than the core saves.
+On whole-SoC energy the baseline is ahead on BERT and ResNet-50. Any claim about DVFS on this
+accelerator must state which of the two energies it refers to.
+
+\subsection{Ablation: the active-core term}\label{sec:decode}
+
+The first decode run lost $17.9\%$ performance. The uncorrected model predicted $98.6\%$ of
+decode time to be frequency-insensitive and assigned 1200\,MHz to every kernel.
+
+The cause was a term scaling effective bandwidth by active core count. That term double-counts:
+the per-core DMA injection limit already appears in $c_{\mathrm{core}}$ as
+$B/\beta_{\mathrm{port}}$ (Equation~2). BERT and ResNet occupy 20--25 cores on average, where a
+fit absorbs the duplication; decode occupies as few as one, where it reduces effective bandwidth
+to $8\%$ of peak and inflates $b_{\mathrm{mem}}$ roughly twofold.
+
+Removing the term changed the BERT/ResNet fit from $1.28\times$ to $1.29\times$ and decode from
+$1.56\times$ to $1.06\times$. We therefore deleted the parameter rather than retuning it. The
+error was structural and invisible to two workloads of similar core occupancy; only a workload
+differing in that dimension exposed it.
+
+\section{Discussion and Limitations}\label{sec:lim}
+
+\textbf{Energy--latency trade.} The compile-time policy wins on AICore energy and loses on
+latency. On whole-SoC energy the baseline is ahead by 0.6 points on BERT and 0.3 on ResNet-50,
+because non-AICore power is constant and integrates over wall time. Under a hard latency
+budget the baseline operating point is preferable.
+
+\textbf{Threats to validity.}
+\begin{enumerate}\itemsep0pt \parskip0pt \topsep2pt
+\item \emph{Architecture specificity (not GPUs or CPUs).} Our MLIR pass and roofline model target
+  software-managed spatial NPUs with explicit scratchpads (SPAD/L0), explicit asynchronous
+  DMAs, and static affine loop nests. They do not directly apply to \emph{GPUs} (which hide
+  latency via SIMT warp scheduling across SMs, hardware-managed L1/L2 caches, and coalescing,
+  none of which our single-core $\max(c_{\mathrm{core}}, b_{\mathrm{mem}} f)$ equation models)
+  or to \emph{CPUs} (where out-of-order execution, hardware prefetchers, coherent L1/L2/L3
+  caches, and $10$--$50\,\mu\mathrm{s}$ OS/MSR transitions require hardware cache-miss models
+  or PMU counters rather than static DMA descriptors).
+\item \emph{Workload and validation scope.} Only three dense workloads are evaluated (BERT-base
+  prefill, GPT-2 decode, ResNet-50); sparse/irregular graphs, dynamic control flow, MoE
+  routing, and multi-chip training are out of scope. Exact pass counts (Section~\ref{sec:valid})
+  are verified on GEMM kernels only (not vector-only kernels).
+\item \emph{Constants are not held out.} $R_0$ was fitted on measured sweeps of BERT and
+  ResNet, which we also evaluate. $\mathrm{BW}_{\max}$ is a machine property and transfers.
+  The claim is therefore no profiling run \emph{of the kernel being optimized}, not zero
+  measurement anywhere: the machine model is calibrated once, offline.
+  GPT-2 decode is the single out-of-sample workload.
+\item \emph{DMA bytes are under-counted on convolutions} (median $0.88$ on ResNet, exact on
+  BERT). Equation~1 is a hard $\max$, so the error matters only where the two terms are close,
+  which is where DRAM-heavy convolutions sit. L2 reuse and cache-line fill waste were both
+  tested as explanations; both increased the error. The mechanism is unresolved.
+\item \emph{Precision.} All workloads run in fp32 (PyTorchSim's fp16 path was unverified here),
+  whereas the modeled DaVinci cube is natively an fp16 datapath and modern inference often
+  uses fp16/bf16 or int8/fp8 quantization. At fp16 or lower precision, DRAM traffic halves (or
+  drops further) while systolic work does not, shifting kernels towards compute-bound, so the
+  DVFS headroom reported here is an upper bound on what lower-precision inference would offer.
+\item \emph{Simulation and external power constants.} Results are measured in
+  PyTorchSim/TOGSim + Ramulator2 rather than physical silicon. The simulator has no power or
+  thermal model, so watts come from the reference paper's published anchors. Both arms use
+  identical constants. A sweep over all assumed constants (46 runs) moves our saving between
+  $-2.5\%$ and $-7.1\%$ and leaves us ahead in every run; the dominant sensitivity is that
+  paper's voltage--frequency curve, not a constant we chose.
+\item \emph{Search variance is uncharacterized.} One seed per configuration. A numerically
+  negligible perturbation changes 88 of 276 selected frequencies, so margins are of the same
+  order as seed variance.
+\item \emph{Granularity and uncore unused.} An IR attribute yields one frequency per compiled
+  artefact, strictly less expressive than a runtime mechanism. \textsc{SetFreq} addresses both
+  clock domains, but every policy reported here sets the core clock only; uncore (L2/NoC)
+  savings are not measured.
+\end{enumerate}
+
+\section{Artifact}
+
+Code, patches and the measured profiles are at\\
+\small\url{https://github.com/NeyagapulaSiddhartha/SystemsForML.git}\normalsize\ , with a README giving
+build and run instructions. Every table here is regenerated by one command, and the policy
+search, model accuracy and sensitivity sweep run from the shipped profiles without a simulator.
+Because PyTorchSim/TOGSim and LLVM/MLIR are external dependencies not vendored in this
+repository, Appendix~\ref{app:repro} provides the complete step-by-step instructions to clone
+PyTorchSim and LLVM, apply our patches, build the MLIR pass, and execute the simulator
+commands.
+
+\label{endc}
+\begin{thebibliography}{9}\small
+\bibitem{wang} Wang et al. Using Analytical Performance/Power Model and Fine-Grained DVFS
+  to Enhance AI Accelerator Energy Efficiency. \emph{ASPLOS '25}, Rotterdam, 2025.
+\bibitem{davinci} H.~Liao, J.~Tu, J.~Xia, X.~Zhou. DaVinci: A Scalable Architecture for
+  Neural Network Computing. \emph{Hot Chips 31}, 2019.
+\bibitem{pytorchsim} W.~Yang, Y.~Shin, O.~Woo, G.~Park, H.~Ham, J.~Kang, J.~Park, G.~Kim.
+  PyTorchSim: A Comprehensive, Fast, and Accurate NPU Simulation Framework. \emph{MICRO '25},
+  Seoul, 2025, pp.~1363--1380.
+\bibitem{mlir} C.~Lattner, M.~Amini, U.~Bondhugula, A.~Cohen, A.~Davis, J.~Pienaar,
+  R.~Riddle, T.~Shpeisman, N.~Vasilache, O.~Zinenko. MLIR: Scaling Compiler Infrastructure
+  for Domain Specific Computation. \emph{CGO}, 2021, pp.~2--14.
+\bibitem{roofline} S.~Williams, A.~Waterman, D.~Patterson. Roofline: An Insightful Visual
+  Performance Model for Multicore Architectures. \emph{Communications of the ACM},
+  52(4):65--76, 2009.
+\bibitem{ramulator} Y.~Kim, W.~Yang, O.~Mutlu. Ramulator: A Fast and Extensible DRAM
+  Simulator. \emph{IEEE Computer Architecture Letters}, 15(1):45--49, 2016.
+\end{thebibliography}
+
+\clearpage
+\appendix
+\section{Reproducing the Simulator and Experiments}\label{app:repro}
+
+The project repository does not vendor PyTorchSim or LLVM/MLIR; instead, it ships the MLIR
+analysis pass, performance model, baseline pipeline, frozen profiles, and git patches. Below
+are the exact steps to reproduce both the simulator-free (Tier~1) results and the full
+PyTorchSim/TOGSim (Tier~2) experiments.
+
+\subsection{Step 1: Clone This Repository (and Run Tier 1 Without a Simulator)}
+{\footnotesize
+\begin{verbatim}
+git clone https://github.com/NeyagapulaSiddhartha/SystemsForML.git
+cd SystemsForML
+export PROJ=$PWD
+\end{verbatim}
+}
+From the shipped profiles alone (Python~3 only), you can immediately reproduce policy
+selection, cycle-model refitting, and the 46-run power-constant sensitivity sweep:
+{\footnotesize
+\begin{verbatim}
+# Baseline vs. compile-time DVFS policy on BERT (1 layer)
+python3 dvfs_baseline/dvfs_pipeline.py \
+  --profile dvfs_baseline/results/ascend910_bert_b4s512/profile.json \
+  --layers 1 --classifier slope --interval-us 148 --alpha-mode interp \
+  --aicore-anchor-w 56.2 --p-other-w 205.6 --json-out /tmp/ga_base.json
+
+python3 dvfs_baseline/dvfs_pipeline.py \
+  --profile ours/results/profile_final_bert.json \
+  --layers 1 --classifier slope --interval-us 148 --alpha-mode interp \
+  --aicore-anchor-w 56.2 --p-other-w 205.6 --json-out /tmp/ga_ours.json
+
+# Cycle-model accuracy across 95 kernels x 9 frequencies and power sensitivity sweep
+python3 ours/model/fit2.py
+python3 ours/model/sweep_power_constants.py
+\end{verbatim}
+}
+
+\subsection{Step 2: Clone PyTorchSim and Patched LLVM/MLIR}
+Clone upstream PyTorchSim (recursively to fetch TOGSim and simulator submodules) and build
+it following its repository instructions (or its pre-built container):
+{\footnotesize
+\begin{verbatim}
+git clone --recursive https://github.com/PSAL-POSTECH/PyTorchSim.git
+cd PyTorchSim
+# Apply our SetFreqNode serialization patch to AsmParser
+git apply "$PROJ/ours/instrument/patches/pytorchsim_setfreq_tog.patch"
+# Build TOGSim/build/bin/Simulator and the Python environment per PyTorchSim docs
+\end{verbatim}
+}
+Next, clone the matching PSAL-POSTECH LLVM/MLIR fork (tag \texttt{v1.0.8}), apply our
+\texttt{SetFreqNode} IR-lowering patch, and build \texttt{mlir-opt}:
+{\footnotesize
+\begin{verbatim}
+git clone --depth 1 --branch v1.0.8 --filter=blob:none --sparse \
+  https://github.com/PSAL-POSTECH/llvm-project.git
+cd llvm-project
+git sparse-checkout set mlir llvm cmake third-party utils
+git apply "$PROJ/ours/instrument/patches/llvm_setfreq_tog.patch"
+cmake -G Ninja -S llvm -B build -DLLVM_ENABLE_PROJECTS=mlir \
+  -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD="X86;RISCV" \
+  -DMLIR_INCLUDE_TESTS=ON
+ninja -C build -j64 mlir-opt
+\end{verbatim}
+}
+Note: update \path{ramulator_config_path} in \path{ours/configs/ascend910_ours.yml}
+and \path{dvfs_baseline/configs/ascend910_timing.yml} to point to
+\path{<PyTorchSim>/configs/ramulator2_configs/HBM2_TPUv4.yaml} if your checkout is not
+at \path{/data/cs23mtech12010/PytorchSim}.
+
+\subsection{Step 3: Initialize Environment and Build the MLIR Cost-Model Pass}
+Source \texttt{setup\_env.sh}, then \textbf{re-export} \texttt{TORCHSIM\_LLVM\_PATH} so it
+points to your patched \texttt{mlir-opt} (\texttt{setup\_env.sh} otherwise resets it to the
+unpatched release binary, causing zero \texttt{SetFreqNode} emissions silently):
+{\footnotesize
+\begin{verbatim}
+export PTS=/path/to/PyTorchSim
+source "$PTS/setup_env.sh"
+export TORCHSIM_LLVM_PATH=/path/to/llvm-project/build/bin
+export TOGSIM_BIN="$PTS/TOGSim/build/bin/Simulator"
+
+cd "$PROJ/ours/mlir_pass"
+cmake -B build -DMLIR_DIR=/path/to/llvm-project/build/lib/cmake/mlir
+cmake --build build
+\end{verbatim}
+}
+
+\subsection{Step 4: Compile Workloads and Run 9-Frequency Simulator Sweeps}
+Use a short output path (\texttt{\$RUNS}) so Spike functional runs stay within the
+2048-byte proxy-kernel argument limit:
+{\footnotesize
+\begin{verbatim}
+export RUNS=/tmp/npu_runs && mkdir -p "$RUNS"
+
+# Compile & simulate at 1800 MHz (BERT prefill, GPT-2 decode, ResNet-50)
+bash "$PROJ/dvfs_baseline/scripts/run_workload.sh" "$RUNS/baseline_bert_b4s512" \
+  "$PROJ/dvfs_baseline/configs/ascend910_timing.yml" \
+  "$PROJ/dvfs_baseline/workloads/bert_layer.py" 4 512
+
+bash "$PROJ/dvfs_baseline/scripts/run_workload.sh" "$RUNS/edge_gpt2_decode_b1s512" \
+  "$PROJ/dvfs_baseline/configs/ascend910_timing.yml" \
+  "$PROJ/experiments/perf_model_edge_cases/workloads/transformer.py" gpt2_decode 1 512
+
+bash "$PROJ/dvfs_baseline/scripts/run_workload.sh" "$RUNS/baseline_resnet50_b8" \
+  "$PROJ/dvfs_baseline/configs/ascend910_timing.yml" \
+  "$PROJ/dvfs_baseline/workloads/resnet50.py" 8
+
+# Sweep TOGSim across 1000..1800 MHz (adjust parallelism from 100 if needed)
+bash "$PROJ/dvfs_baseline/scripts/freq_sweep.sh" "$RUNS/baseline_bert_b4s512" \
+  "$PROJ/dvfs_baseline/configs/ascend910_timing.yml" 100
+bash "$PROJ/dvfs_baseline/scripts/freq_sweep.sh" "$RUNS/edge_gpt2_decode_b1s512" \
+  "$PROJ/dvfs_baseline/configs/ascend910_timing.yml" 100
+bash "$PROJ/dvfs_baseline/scripts/freq_sweep.sh" "$RUNS/baseline_resnet50_b8" \
+  "$PROJ/dvfs_baseline/configs/ascend910_timing.yml" 100
+\end{verbatim}
+}
+
+\subsection{Step 5: Validate the Cost Model and Run Instrumented DVFS}
+{\footnotesize
+\begin{verbatim}
+# 1. Validate MLIR pass instruction/DMA counts against TOGSim (800 kernel variants)
+python3 "$PROJ/ours/mlir_pass/validate_pass.py" \
+  baseline_bert_b4s512 baseline_resnet50_b8 0
+
+# 2. Measure TOGSim DRAM bandwidth ceiling and refit cycle model
+python3 "$PROJ/ours/model/peakbw.py"
+python3 "$PROJ/ours/model/dataset2.py" && python3 "$PROJ/ours/model/fit2.py"
+
+# 3. Generate compile-time DVFS profile from the MLIR pass alone
+python3 "$PROJ/ours/model/make_profile_mlir.py" \
+  "$RUNS/baseline_bert_b4s512" \
+  "$PROJ/dvfs_baseline/results/ascend910_bert_b4s512/profile.json" \
+  /tmp/prof_bert_new.json
+
+# 4. Run end-to-end instrumented TOGSim experiments (with all-1800 null control)
+bash "$PROJ/ours/instrument/rerun25.sh" bert
+bash "$PROJ/ours/instrument/rerun25.sh" gpt2decode
+bash "$PROJ/ours/instrument/rerun25.sh" resnet
+
+# 5. Run the full MLIR-attribute -> SetFreqNode -> TOGSim compiler path
+bash "$PROJ/ours/instrument/rerun27.sh" bert
+
+# 6. Verify simulator-side SetFreq tests (T1--T7)
+bash "$PROJ/ours/tests/test_setfreq.sh"
+\end{verbatim}
+}
+
+\end{document}

@@ -1,0 +1,1 @@
+["q_proj","k_proj","v_proj","q_scale_copy","k_scale_copy","scores_bmm","softmax_max","softmax_expsum","softmax_norm","v_copy","pv_bmm","ctx_copy","out_proj","ln1_stats","ln1_rsqrt","ln1_norm","ffn1","gelu","ffn2","ln2_stats","ln2_norm","ln2_affine","ln2_save_rstd"]

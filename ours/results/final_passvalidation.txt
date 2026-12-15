@@ -1,0 +1,7 @@
+kernels: 800   pass failures: 0
+  COMP    exact   92/  92   median err   +0.00%
+  BAR     exact   92/  92   median err   +0.00%
+  MOVIN   exact  615/ 800   median err   +0.00%
+  MOVOUT  exact  651/ 800   median err   +0.00%
+
+[exited with code 0]
